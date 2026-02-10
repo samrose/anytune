@@ -1,0 +1,6 @@
+numpy
+scikit-optimize
+prophet
+otava
+scipy
+pandas

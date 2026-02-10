@@ -1,0 +1,10 @@
+% Default detection rules for Anytune
+
+% A metric is degraded when CUSUM fires and it's not seasonal
+metric_degraded(Metric) :-
+    cusum_degradation(Metric, _),
+    not seasonal_expected(Metric, true).
+
+% Should optimize when any metric is degraded
+should_optimize(knobs) :-
+    metric_degraded(_).

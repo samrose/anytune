@@ -1,0 +1,29 @@
+# Nix
+.nix-mix/
+.nix-hex/
+result
+
+# Elixir
+/_build/
+/cover/
+/deps/
+/doc/
+/.fetch
+erl_crash.dump
+*.ez
+*.beam
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Nix shell local state
+.nix-mix/
+.nix-hex/
+
+# IDE
+.elixir_ls/
+.vscode/
+.idea/
