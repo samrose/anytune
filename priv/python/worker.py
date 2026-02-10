@@ -47,19 +47,21 @@ def main():
         if not line:
             continue
 
+        request_id = None
         try:
             request = json.loads(line)
+            request_id = request.get("id")
             command = request.get("command", "")
             handler = HANDLERS.get(command)
 
             if handler:
                 result = handler(request)
-                response = {"ok": True, "id": request.get("id"), "result": result}
+                response = {"ok": True, "id": request_id, "result": result}
             else:
-                response = {"ok": False, "id": request.get("id"), "error": f"unknown command: {command}"}
+                response = {"ok": False, "id": request_id, "error": f"unknown command: {command}"}
 
         except Exception as e:
-            response = {"ok": False, "id": request.get("id", None), "error": str(e)}
+            response = {"ok": False, "id": request_id, "error": str(e)}
 
         sys.stdout.write(json.dumps(response) + "\n")
         sys.stdout.flush()

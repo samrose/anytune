@@ -4,3 +4,4 @@ prophet
 otava
 scipy
 pandas
+pytest
