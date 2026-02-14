@@ -332,3 +332,9 @@ anytune/
 | prophet | Time-series forecasting |
 
 Consumer must have Python 3.10+ with requirements installed.
+
+## Known Consumer: pgtune
+
+The first consumer of Anytune is **pgtune** — a standalone Elixir application that auto-tunes PostgreSQL databases running on mxc microVMs. pgtune implements `Anytune.Tunable` with PostgreSQL-specific metrics, scoring, and holistic optimization (knobs + indexes + hints). It uses mxc for blue-green canary deployment and PgBouncer traffic routing, all on NixOS microVMs.
+
+See `docs/plans/2026-02-10-pgtune-design.md` for the full design.
