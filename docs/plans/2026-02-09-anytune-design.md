@@ -2,6 +2,8 @@
 
 A generic adaptive tuning library that provides detection, forecasting, and optimization — orchestrated by Elixir, powered by Python ML, with user-extensible decision rules via Datalog.
 
+> **Doc status (reconciled with code 2026-06-07).** This document is the original design plus corrections to match the implementation as it actually stands. The Python worker pool is now backed by [NimblePool](https://hex.pm/packages/nimble_pool). Two pieces described in the original design are **not yet implemented** and are flagged inline below: the periodic **Scheduler** and **subscriptions** (`Anytune.subscribe/4`). Heavy ML is currently invoked **on demand** through the public API (`forecast/3`, `edivisive/4`, `usl/3`, `optimize/2`), not on a timer.
+
 ## Problem
 
 pgtune is a sophisticated PostgreSQL auto-tuner (CUSUM, Prophet, E-Divisive, Random Forest/Bayesian Optimization, blue-green canary deployment), but it's hardcoded to PostgreSQL. The detection-to-optimization pipeline is general-purpose. The decision matrix (`layered_detector.py`) is a series of if/elif branches that should be composable, user-extensible Datalog rules.
@@ -31,7 +33,7 @@ Consumer App (pgtune-elixir, mxc, anything)
   |  - Seasonal             after each cycle           |
   |  - Confidence           User-extensible            |
   |                                                    |
-  |  Python Worker Pool (erlexec)                      |
+  |  Python Worker Pool (NimblePool + erlexec)         |
   |  +------------------+ +------------------+         |
   |  | Detection        | | Optimizer        |         |
   |  | - Prophet         | | - RF/BayesOpt   |         |
@@ -59,13 +61,14 @@ Prophet, Random Forest/Bayesian Optimization, E-Divisive, and USL modeling genui
 
 The fast detection path never leaves the BEAM. Python is only invoked for work that justifies the boundary crossing.
 
-### Python Orchestration: erlexec with Worker Pools
+### Python Orchestration: NimblePool over erlexec workers
 
-- erlexec manages long-lived Python processes with OS-level monitoring, signals, and crash isolation
-- Workers are pre-warmed at startup (Python imports numpy/sklearn once, then handles requests)
-- JSON-over-stdin/stdout communication — one JSON object per line
-- Worker pool provides backpressure and automatic restart on crash
-- Ships as a hex dependency, no sidecar deployment needed
+- The pool is a `NimblePool` (`Anytune.Python.Pool`, implementing the `NimblePool` behaviour). Each pooled worker is a `GenServer` (`Anytune.Python.Worker`) that wraps one long-lived Python OS process spawned via `:exec.run/2` with `[:stdin, :stdout, :stderr, :monitor]`.
+- erlexec gives OS-level monitoring and crash isolation; the worker's `:DOWN` handler fails in-flight requests with `{:error, :worker_died}` and NimblePool replaces the worker.
+- NimblePool provides FIFO **backpressure**: callers `checkout!` a worker, blocking when all are busy — no head-of-line blocking from random dispatch. `Anytune.Python.Pool.call/4` wraps checkout + the worker call with a timeout (default 30s; ML calls pass 60s), returning `{:error, :pool_timeout}` if no worker frees in time.
+- Workers are pre-warmed at startup (`lazy: false` by default), so Python imports numpy/sklearn/etc. once, then handles requests.
+- JSON-over-stdin/stdout communication — one JSON object per line.
+- Ships as a hex dependency, no sidecar deployment needed. (The HA roadmap proposes moving Python out-of-process behind an `Anytune.ML` behaviour — see `docs/plans/2026-06-07-ha-realtime-roadmap.md`.)
 
 ### Datalox Integration: Flat Facts
 
@@ -99,16 +102,22 @@ Deployment strategies vary wildly across domains (blue-green canary for PostgreS
 
 ## Supervision Tree
 
+Each tuner instance is an `Anytune.Supervisor` (registered as `:"#{name}_sup"`, `strategy: :one_for_one`) with three children:
+
 ```
-Anytune.Supervisor (:my_tuner)
-+-- Anytune.DetectionServer     -- Elixir CUSUM + seasonal, runs on ingest
-+-- Anytune.FactStore           -- Datalox DB, rules, fact management
-+-- Anytune.PythonPool          -- erlexec worker pool
-|   +-- Worker 1 (prophet, e-divisive, usl)
-|   +-- Worker 2
-+-- Anytune.Optimizer           -- Drives RF/BayesOpt via python pool
-+-- Anytune.Scheduler           -- Periodic tasks (baseline refit, batch analysis)
+Anytune.Supervisor (:my_tuner_sup)
++-- Anytune.FactStore         (:my_tuner_store)      -- Datalox DB, rules, fact management
++-- Anytune.Detection.Server  (:my_tuner_detection)  -- Elixir CUSUM + seasonal, runs on ingest
++-- Anytune.Python.Pool       (:my_tuner_pool)       -- NimblePool of erlexec workers
+    +-- Worker 1 (prophet, e-divisive, usl, optimizer)
+    +-- Worker 2
 ```
+
+> **Not supervised processes (current code):**
+> - `Anytune.Optimizer` is a **plain module** (`Anytune.Optimizer.optimize/3`) called on demand via `Anytune.optimize/2` — it drives RF/BayesOpt through the pool but is not its own GenServer.
+> - There is **no `Anytune.Scheduler`** yet. Periodic heavy tasks (see "Periodic" below) are not auto-run; the consumer triggers them via the public API. This is planned, not built.
+>
+> A top-level `Anytune.Application` also starts an (empty) `Anytune.AppSupervisor`; tuner instances are started per the `child_spec` below, typically under the consumer's own tree.
 
 Started as a child in the consumer's supervision tree:
 
@@ -117,33 +126,40 @@ Started as a child in the consumer's supervision tree:
   name: :my_tuner,
   tunable: MyApp.PostgresTunable,
   rules: ["priv/rules/tuning.dl"],
-  python_pool: [size: 2],
-  detection: [interval: :timer.seconds(60)]}
+  python_pool: [size: 2]}
 ```
+
+Recognized options: `:name`, `:tunable`, `:rules` (list of `.dl` paths), `:python_pool` (forwarded to the pool, e.g. `[size: 2]`). *(A `:detection` interval option is not yet consumed — there is no scheduler to honor it.)*
 
 ## Public API
 
 ```elixir
-# Push metrics
+# Push metrics (immediate, pure-Elixir detection + rule eval)
 Anytune.ingest(:my_tuner, %{"tps" => 1200, "latency_p99" => 12.5})
 
 # Query the decision engine
 Anytune.query(:my_tuner, {:should_optimize, [:_]})
 
-# Run optimization on demand
-{:ok, config} = Anytune.optimize(:my_tuner)
+# Run optimization on demand (RF/BayesOpt via the Python pool)
+{:ok, config} = Anytune.optimize(:my_tuner, iterations: 50)
 
-# Get forecast
-{:ok, forecast} = Anytune.forecast(:my_tuner, "tps", hours: 24)
+# Forecast (Prophet) — pass the series explicitly
+{:ok, forecast} =
+  Anytune.forecast(:my_tuner, "tps",
+    timestamps: tss, values: vals, periods: 24, freq: "H")
+
+# E-Divisive change-point detection (Apache Otava)
+{:ok, result} = Anytune.edivisive(:my_tuner, "tps", values, min_magnitude: 0.10)
+
+# USL model: :fit | :predict | :deviation
+{:ok, usl} =
+  Anytune.usl(:my_tuner, :fit, %{"concurrency" => [...], "throughput" => [...]})
 
 # Load additional rules at runtime
 Anytune.load_rules(:my_tuner, "path/to/custom_rules.dl")
-
-# Subscribe to derived facts
-Anytune.subscribe(:my_tuner, {:should_optimize, [:_]}, fn fact ->
-  # react
-end)
 ```
+
+> **Not yet implemented:** `Anytune.subscribe/4` (push notification of derived facts). The original design called for it; today consumers poll with `Anytune.query/2` after `ingest/2`. The "subscription callbacks fire" step in the Detection Flow below reflects that future API, not current behavior.
 
 ## Tunable Behaviour
 
@@ -192,23 +208,25 @@ Given a config map, return a score (0.0-1.0, higher is better). The consumer dec
 
 ### On Ingest (Immediate, Pure Elixir)
 
-1. DetectionServer receives metrics map
+1. `Anytune.Detection.Server` receives metrics map
 2. CUSUM detectors update accumulators, check for threshold breach
 3. Seasonal baseline checks if values are within expected range
 4. Results asserted as facts into Datalox
 5. Rules evaluate, deriving facts like `should_optimize(knobs)`
-6. Subscription callbacks fire
+6. *(Planned)* Subscription callbacks fire — see the `subscribe/4` note above; not implemented yet.
 
-### Periodic (Python via erlexec, Background)
+### Periodic / Heavy ML (Python via NimblePool, on demand)
 
-| Task | Default Interval | Runtime |
-|---|---|---|
-| Seasonal baseline refit | 6 hours | Elixir |
-| Prophet forecast | 1 hour | Python |
-| E-Divisive batch analysis | 6 hours | Python |
-| USL model update | 1 hour | Python |
+> **Not yet implemented as a scheduler.** The original design called for a background `Anytune.Scheduler` running these tasks on intervals. Today there is no scheduler — the consumer invokes heavy ML **on demand** through the public API, and is responsible for any timing/cadence. The intervals below are the *intended* defaults for a future scheduler, not current behavior.
 
-Python results are asserted as facts when they return:
+| Task | Intended Interval | Runtime | Current trigger |
+|---|---|---|---|
+| Seasonal baseline refit | 6 hours | Elixir | continuous online update on `ingest/2` (no batch refit) |
+| Prophet forecast | 1 hour | Python | `Anytune.forecast/3` |
+| E-Divisive batch analysis | 6 hours | Python | `Anytune.edivisive/4` |
+| USL model update | 1 hour | Python | `Anytune.usl/3` |
+
+When a consumer runs these, Python results can be asserted as facts (the consumer asserts them, or a future scheduler will):
 
 ```prolog
 prophet_forecast("tps", 1250, 1100, 1400).
@@ -220,8 +238,8 @@ The fast path never blocks on Python. Rules that reference Python-derived facts 
 
 ## Optimization Flow
 
-1. Consumer calls `Anytune.optimize/1` (triggered by subscription, manual, etc.)
-2. Optimizer fetches `parameter_space/0` from the Tunable module
+1. Consumer calls `Anytune.optimize/2` (triggered manually, by polling `query/2`, etc.)
+2. `Anytune.Optimizer.optimize/3` fetches `parameter_space/0` from the Tunable module
 3. Sends dimensions to Python worker to initialize skopt Optimizer (Random Forest + Bayesian Optimization)
 4. For each iteration: Python suggests config, Elixir calls `Tunable.score/1`, score sent back to Python
 5. After N iterations, best config returned to consumer
@@ -284,31 +302,33 @@ anytune/
 +-- lib/
 |   +-- anytune.ex                   # Public API
 |   +-- anytune/
+|       +-- application.ex           # OTP app, starts (empty) AppSupervisor
 |       +-- tunable.ex               # Behaviour definition
 |       +-- metric_def.ex            # MetricDef struct
 |       +-- dimension.ex             # Dimension struct
-|       +-- supervisor.ex            # Top-level supervisor
+|       +-- supervisor.ex            # Per-tuner supervisor (FactStore, Detection, Pool)
 |       +-- detection/
 |       |   +-- server.ex            # GenServer, runs detectors on ingest
 |       |   +-- cusum.ex             # Pure Elixir CUSUM
 |       |   +-- seasonal_baseline.ex # Pure Elixir seasonal baseline
 |       |   +-- confidence.ex        # Signal confidence calculator
 |       +-- fact_store.ex            # Datalox DB, rule loading, fact lifecycle
-|       +-- optimizer.ex             # Drives optimization via Python pool
-|       +-- scheduler.ex             # Periodic heavy tasks
+|       +-- optimizer.ex             # On-demand module: drives optimization via Python pool
 |       +-- python/
-|           +-- pool.ex              # erlexec worker pool
-|           +-- worker.ex            # Single worker lifecycle
+|           +-- pool.ex              # NimblePool of Python workers
+|           +-- worker.ex            # Single worker lifecycle (GenServer + erlexec)
+|       # (no scheduler.ex yet — periodic tasks not implemented)
 +-- priv/
-|   +-- rules/
-|   |   +-- detection.dl             # Shipped default rules
 |   +-- python/
-|       +-- worker.py                # JSON stdin/stdout loop
+|       +-- worker.py                # JSON stdin/stdout dispatch loop
 |       +-- prophet_forecaster.py
 |       +-- edivisive.py
 |       +-- usl_model.py
 |       +-- optimizer.py
 |       +-- requirements.txt
+|       +-- tests/                   # pytest suite for the Python workers
++-- priv/rules/
+|   +-- detection.dl                 # Shipped default rules
 +-- test/
 ```
 
@@ -319,19 +339,24 @@ anytune/
 | Dep | Purpose |
 |---|---|
 | datalox | Rule engine for decision layer |
-| erlexec | Python process management |
+| erlexec | Python OS-process management |
+| nimble_pool | Worker pool for the Python processes |
 | jason | JSON encoding for Python IPC |
 | telemetry | Instrumentation |
 
-### Python (requirements.txt)
+### Python (priv/python/requirements.txt)
 
 | Dep | Purpose |
 |---|---|
 | numpy | Numerical operations |
+| scipy | Curve fitting (USL) and numerical routines |
+| pandas | Data frames for Prophet / time-series handling |
 | scikit-optimize | Random Forest + Bayesian optimization |
 | prophet | Time-series forecasting |
+| otava | E-Divisive change-point detection (Apache Otava) |
+| pytest | Python worker test suite |
 
-Consumer must have Python 3.10+ with requirements installed.
+Consumer must have Python 3.10+ with requirements installed (e.g. a `.venv`).
 
 ## Known Consumer: pgtune
 
