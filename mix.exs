@@ -31,6 +31,7 @@ defmodule Anytune.MixProject do
       {:datalox, github: "samrose/datalox"},
       {:erlexec, "~> 2.0"},
       {:jason, "~> 1.4"},
+      {:nimble_pool, "~> 1.1"},
       {:telemetry, "~> 1.2"}
     ]
   end
